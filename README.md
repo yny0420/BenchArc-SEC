@@ -15,7 +15,13 @@ scientific packages. The current build targets Apple Silicon and is not
 notarized. On first launch, macOS may require Control-clicking the application
 and choosing **Open**.
 
-## Version 0.2 scope
+## Version 0.3
+
+- Compare files on shared axes with **Overlay curves**. Select visible traces,
+  edit legend names and colors, fit the axes, and export one grouped SVG or
+  600-dpi PNG. Each trace retains its original X coordinates. Optional scaling
+  uses each trace's own visible maximum or reference peak.
+- Switch off the overlay to resume single-trace editing, integration and batch export.
 
 - Use the white BenchArc chromatography-arc icon in Finder, Applications, and
   the macOS Dock.

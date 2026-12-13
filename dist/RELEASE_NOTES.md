@@ -1,4 +1,11 @@
-# BenchArc SEC 0.2.4
+# BenchArc SEC 0.3.0
+
+## New in 0.3.0
+
+- Compare selected traces on shared axes with individual colors and editable legend labels.
+- Export the comparison as one grouped SVG or 600-dpi PNG.
+- Fit the combined signal range using raw values or per-curve normalization.
+- Fixed CSV column selection when a UV channel prefix competed with an explicit volume column.
 
 ## Fixed in 0.2.4
 
@@ -43,22 +50,14 @@
   font sizes, and optional peak annotation.
 - Smoothing, baseline subtraction, normalization, and area shading are disabled
   by default.
-- Editable SVG and 3600 x 2400, 600-dpi PNG export.
+- Editable SVG and 600-dpi PNG export. Overlay legends add space above the plot.
 
 ## Verification
 
-- Core tests: 5 passed.
-- Real UNICORN sample: 28,400 UV points loaded.
-- Two-file batch smoke test exported two SVG files, two 600-dpi PNG files, and
-  one peak-area CSV. With 16–20 ml bounds, the sample produced raw area
-  `493.4061 mAU·ml`, linear-baseline-corrected area `260.6355 mAU·ml`, and a
-  normalization reference at `17.862581 ml` (`170.561371 mAU`).
-- Reference-image digitization: plot rectangle `(281, 90, 1656, 905)`;
-  extracted peak approximately 13.0 ml and 26.56 mAU.
-- Frozen application launched successfully from the mounted DMG.
-- Application bundle passed deep strict code-signature verification.
-- DMG checksum verified by `hdiutil`.
-- SHA-256: `f5eb0ea2eae0db51008a233c3b89510747f37055a0ed006b1d279ca53e4bad61`
+- 10 tests passed, covering parsing, single and multi-curve rendering, normalization,
+  image extraction, editing, and SVG/PNG export.
+- Compared three simulated CSV runs with different peak heights, positions and sampling intervals.
+- Verified separate batch exports and area CSV generation using simulated data.
 
 ## Distribution note
 

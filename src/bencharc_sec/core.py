@@ -25,6 +25,13 @@ class TraceData:
 
 
 @dataclass(frozen=True)
+class OverlayCurve:
+    trace: TraceData
+    label: str
+    color: str
+
+
+@dataclass(frozen=True)
 class PlotSettings:
     x_min: float
     x_max: float
@@ -152,7 +159,7 @@ def _numeric_columns(headers: list[str], rows: list[list[str]]) -> list[int]:
 def _score_column(name: str, keywords: Iterable[str], preferred_channel: str) -> int:
     lower = name.lower()
     score = sum(2 for keyword in keywords if keyword in lower)
-    if lower.startswith(preferred_channel.lower() + " "):
+    if score and lower.startswith(preferred_channel.lower() + " "):
         score += 20
     return score
 
@@ -184,7 +191,7 @@ def read_trace(path: str | Path, preferred_channel: str = "UV") -> TraceData:
     x_idx = _choose_column(
         headers,
         numeric,
-        ["elution", "volume", " ml", "time", "min", "cv"],
+        ["elution", "volume", "ml", "time", "min", "cv"],
         preferred_channel,
     )
     y_idx = _choose_column(
@@ -411,23 +418,85 @@ def _scaled_points(
     return list(zip(px, py))
 
 
-def render_svg(trace: TraceData, settings: PlotSettings) -> str:
-    if not (settings.x_min < settings.x_max and settings.y_min < settings.y_max):
-        raise ValueError("Axis minimum values must be smaller than maximum values.")
-    x, y, notes = prepare_trace(trace, settings)
-    width, height = settings.width, settings.height
-    left = width * 0.16
-    right_margin = width * 0.055
-    top = height * 0.065
-    bottom_margin = height * 0.205
-    plot_width = width - left - right_margin
-    plot_height = height - top - bottom_margin
-    bottom = top + plot_height
-    right = left + plot_width
-    plot = (left, top, plot_width, plot_height)
+def _prepare_curve(curve: OverlayCurve, settings: PlotSettings):
+    try:
+        return prepare_trace(curve.trace, settings)
+    except ValueError as exc:
+        raise ValueError(f"{curve.label}: {exc}") from exc
 
-    points = _scaled_points(x, y, settings, plot)
-    trace_color = html.escape(settings.trace_color)
+
+def fit_overlay(curves: list[OverlayCurve], settings: PlotSettings, *, fit_x: bool = True) -> PlotSettings:
+    """Fit all visible samples on shared axes without resampling their x values."""
+    if not curves:
+        raise ValueError("Check at least one curve to compare.")
+    if fit_x:
+        x_min = min(suggest_settings(c.trace).x_min for c in curves)
+        x_max = max(float(c.trace.x.max()) for c in curves)
+        major = _nice_number((x_max - x_min) / 8)
+        settings = replace(settings, x_min=x_min, x_max=x_max, x_major=major, x_minor=major / 4)
+    low = high = 0.0
+    for curve in curves:
+        _, y, _ = _prepare_curve(curve, settings)
+        low = min(low, float(y.min()))
+        high = max(high, float(y.max()))
+    if low == high:
+        high = 1.0
+    major = _nice_number((high - low) / 6)
+    return replace(settings, y_min=math.floor(low / major) * major,
+                   y_max=math.ceil((high + 0.04 * (high - low)) / major) * major,
+                   y_major=major, y_minor=major / 4)
+
+
+def _legend(curves: list[OverlayCurve], settings: PlotSettings) -> tuple[list[str], int]:
+    # Reserve rows above the plot so labels never cover a peak.
+    size = settings.tick_font_size * 0.75
+    x = margin = settings.width * 0.055
+    row = 0
+    markup = []
+    for curve in curves:
+        label = curve.label + (" (approx.)" if curve.trace.approximate else "")
+        units = sum(1.05 if not ch.isascii() or ch in "MW@" else 0.72 for ch in label)
+        font = min(size, (settings.width - 2 * margin - 62) / max(1, units))
+        length = 62 + units * font
+        if x > margin and x + length > settings.width - margin:
+            x = margin
+            row += 1
+        y = (row + 0.85) * size * 1.5
+        markup.append(
+            f'<line x1="{x:.2f}" x2="{x+48:.2f}" y1="{y:.2f}" y2="{y:.2f}" '
+            f'stroke="{html.escape(curve.color)}" stroke-width="{settings.trace_width}" stroke-linecap="round"/>'
+            f'<text x="{x+62:.2f}" y="{y+font*0.34:.2f}" font-family="Arial, Helvetica, sans-serif" '
+            f'font-size="{font:.2f}">{html.escape(label)}</text>'
+        )
+        x += length + size
+    return markup, math.ceil((row + 1) * size * 1.5)
+
+
+def _visible_segments(points, top, bottom):
+    # Qt SVG does not reliably support SVG clip paths. Split at the actual
+    # intersections instead of flattening out-of-range peaks at the border.
+    segment = []
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if max(y0, y1) < top or min(y0, y1) > bottom:
+            continue
+        if not segment:
+            if top <= y0 <= bottom:
+                segment.append((x0, y0))
+            else:
+                edge = top if y0 < top else bottom
+                segment.append((x0 + (x1 - x0) * (edge - y0) / (y1 - y0), edge))
+        if top <= y1 <= bottom:
+            segment.append((x1, y1))
+        else:
+            edge = top if y1 < top else bottom
+            segment.append((x0 + (x1 - x0) * (edge - y0) / (y1 - y0), edge))
+            yield segment
+            segment = []
+    if segment:
+        yield segment
+
+
+def _polylines(points, trace_color: str, settings: PlotSettings) -> list[str]:
     trace_markup: list[str] = []
     start = 0
     while start < len(points) - 1:
@@ -438,42 +507,99 @@ def render_svg(trace: TraceData, settings: PlotSettings) -> str:
             f'stroke-width="{settings.trace_width}" stroke-linecap="round" stroke-linejoin="round"/>'
         )
         start = end - 1
-    metadata = (
-        f"source={html.escape(trace.source_kind)} "
-        f"approximate={str(trace.approximate).lower()} "
-        f"transformations={html.escape('; '.join(notes) or 'none')}"
-    )
+    return trace_markup
+
+
+def render_svg(trace: TraceData, settings: PlotSettings) -> str:
+    return _render([OverlayCurve(trace, "", settings.trace_color)], settings, overlay=False)
+
+
+def render_overlay_svg(curves: list[OverlayCurve], settings: PlotSettings, *, legend: bool = True) -> str:
+    if not curves:
+        raise ValueError("Check at least one curve to compare.")
+    return _render(curves, settings, overlay=True, legend=legend)
+
+
+def _render(curves: list[OverlayCurve], settings: PlotSettings, *, overlay: bool, legend: bool = False) -> str:
+    if not (settings.x_min < settings.x_max and settings.y_min < settings.y_max):
+        raise ValueError("Axis minimum values must be smaller than maximum values.")
+    width, height = settings.width, settings.height
+    left = width * (0.18 if overlay else 0.16)
+    right_margin = width * 0.055
+    top = height * 0.065
+    bottom_margin = height * 0.205
+    plot_width = width - left - right_margin
+    plot_height = height - top - bottom_margin
+    legend_markup, extra = _legend(curves, settings) if legend else ([], 0)
+    top += extra
+    height += extra
+    bottom = top + plot_height
+    right = left + plot_width
+    plot = (left, top, plot_width, plot_height)
+
+    trace_markup: list[str] = []
+    annotations: list[str] = []
     area_markup: list[str] = []
-    if settings.show_area:
-        result = integrate_peak(trace, settings)
-        area_x, area_y = _interval_points(x, y, settings.area_start, settings.area_end)
-        baseline_y = np.interp(
-            area_x,
-            [settings.area_start, settings.area_end],
-            [area_y[0], area_y[-1]],
+    for index, curve in enumerate(curves, 1):
+        trace = curve.trace
+        x, y, notes = _prepare_curve(curve, settings) if overlay else prepare_trace(trace, settings)
+        points = _scaled_points(x, y, settings, plot)
+        trace_color = html.escape(curve.color)
+        metadata = (
+            f"source={html.escape(trace.source_kind)} "
+            f"approximate={str(trace.approximate).lower()} "
+            f"transformations={html.escape('; '.join(notes) or 'none')}"
         )
-        upper = _scaled_points(area_x, area_y, settings, plot)
-        lower = _scaled_points(area_x[::-1], baseline_y[::-1], settings, plot)
-        polygon = " ".join(f"{px:.2f},{py:.2f}" for px, py in upper + lower)
-        area_markup.append(
-            f'<polygon points="{polygon}" fill="{trace_color}" fill-opacity="0.20" stroke="none"/>'
-        )
-        for boundary in (settings.area_start, settings.area_end):
-            px = left + (boundary - settings.x_min) / (settings.x_max - settings.x_min) * plot_width
-            area_markup.append(
-                f'<line x1="{px:.2f}" y1="{top:.2f}" x2="{px:.2f}" y2="{bottom:.2f}" '
-                f'stroke="{trace_color}" stroke-width="1.5" stroke-dasharray="6 5" opacity="0.65"/>'
+        if settings.show_area and not overlay:
+            result = integrate_peak(trace, settings)
+            area_x, area_y = _interval_points(x, y, settings.area_start, settings.area_end)
+            baseline_y = np.interp(
+                area_x,
+                [settings.area_start, settings.area_end],
+                [area_y[0], area_y[-1]],
             )
-        metadata += (
-            f" peak_area_bounds={result.start:.6g},{result.end:.6g}"
-            f" raw_area={result.raw_area:.8g}"
-            f" linear_baseline_corrected_area={result.baseline_corrected_area:.8g}"
-            f" displayed_area={result.displayed_area:.8g}"
-        )
+            upper = _scaled_points(area_x, area_y, settings, plot)
+            lower = _scaled_points(area_x[::-1], baseline_y[::-1], settings, plot)
+            polygon = " ".join(f"{px:.2f},{py:.2f}" for px, py in upper + lower)
+            area_markup.append(
+                f'<polygon points="{polygon}" fill="{trace_color}" fill-opacity="0.20" stroke="none"/>'
+            )
+            for boundary in (settings.area_start, settings.area_end):
+                px = left + (boundary - settings.x_min) / (settings.x_max - settings.x_min) * plot_width
+                area_markup.append(
+                    f'<line x1="{px:.2f}" y1="{top:.2f}" x2="{px:.2f}" y2="{bottom:.2f}" '
+                    f'stroke="{trace_color}" stroke-width="1.5" stroke-dasharray="6 5" opacity="0.65"/>'
+                )
+            metadata += (
+                f" peak_area_bounds={result.start:.6g},{result.end:.6g}"
+                f" raw_area={result.raw_area:.8g}"
+                f" linear_baseline_corrected_area={result.baseline_corrected_area:.8g}"
+                f" displayed_area={result.displayed_area:.8g}"
+            )
+        if overlay:
+            trace_markup.append(f'<metadata>{metadata} label={html.escape(curve.label)} color={trace_color}</metadata>')
+            trace_markup.append(f'<g id="curve-{index}">')
+            for segment in _visible_segments(points, top, bottom):
+                trace_markup.extend(_polylines(segment, trace_color, settings))
+            trace_markup.append("</g>")
+        else:
+            trace_markup.append(f"<!-- {metadata} -->")
+            trace_markup.extend(_polylines(points, trace_color, settings))
+        if settings.show_peak_label:
+            peak_idx = int(np.nanargmax(y))
+            peak_x = float(x[peak_idx])
+            peak_y = float(y[peak_idx])
+            px, py = _scaled_points(np.array([peak_x]), np.array([peak_y]), settings, plot)[0]
+            label = f"{peak_x:.2f} ml"
+            if overlay and not (top <= py <= bottom):
+                continue
+            fill = f' fill="{trace_color}"' if overlay else ""
+            annotations.append(f'<text{fill} x="{px:.2f}" y="{max(top + settings.tick_font_size, py - 12):.2f}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="{settings.tick_font_size * 0.72:.1f}">{html.escape(label)}</text>')
+
     svg: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
-        f'<!-- {metadata} -->',
         '<rect width="100%" height="100%" fill="white"/>',
+        *legend_markup,
         *area_markup,
         *trace_markup,
         f'<line x1="{left:.2f}" y1="{bottom:.2f}" x2="{right:.2f}" y2="{bottom:.2f}" stroke="black" stroke-width="{settings.axis_width}"/>',
@@ -506,16 +632,10 @@ def render_svg(trace: TraceData, settings: PlotSettings) -> str:
             svg.append(f'<text x="{left - major_length - 8:.2f}" y="{py + settings.tick_font_size * 0.34:.2f}" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="{settings.tick_font_size}">{_format_tick(tick)}</text>')
 
     svg.append(f'<text x="{left + plot_width / 2:.2f}" y="{height - settings.label_font_size * 0.25:.2f}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="{settings.label_font_size}">{html.escape(settings.x_label)}</text>')
-    svg.append(f'<text transform="translate({settings.label_font_size * 0.72:.2f} {top + plot_height / 2:.2f}) rotate(-90)" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="{settings.label_font_size}">{html.escape(settings.y_label)}</text>')
+    label_x = settings.label_font_size * (1.0 if overlay else 0.72)
+    svg.append(f'<text transform="translate({label_x:.2f} {top + plot_height / 2:.2f}) rotate(-90)" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="{settings.label_font_size}">{html.escape(settings.y_label)}</text>')
 
-    if settings.show_peak_label:
-        peak_idx = int(np.nanargmax(y))
-        peak_x = float(x[peak_idx])
-        peak_y = float(y[peak_idx])
-        px, py = _scaled_points(np.array([peak_x]), np.array([peak_y]), settings, plot)[0]
-        label = f"{peak_x:.2f} ml"
-        svg.append(f'<text x="{px:.2f}" y="{max(top + settings.tick_font_size, py - 12):.2f}" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="{settings.tick_font_size * 0.72:.1f}">{html.escape(label)}</text>')
-
+    svg.extend(annotations)
     svg.append("</svg>")
     return "\n".join(svg) + "\n"
 

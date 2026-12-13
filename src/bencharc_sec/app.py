@@ -41,19 +41,25 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QHeaderView,
     QToolBar,
     QVBoxLayout,
     QWidget,
 )
 
 from .core import (
+    OverlayCurve,
     PlotSettings,
     PeakAreaResult,
     TraceData,
     detect_plot_rectangle,
     digitize_image,
+    fit_overlay,
     integrate_peak,
     read_trace,
+    render_overlay_svg,
     render_svg,
     sample_image_color,
     suggest_settings,
@@ -61,6 +67,7 @@ from .core import (
 )
 
 
+OVERLAY_COLORS = ("#0072B2", "#D55E00", "#009E73", "#AA4499", "#E69F00", "#56B4E9", "#332288", "#666666")
 DATA_SUFFIXES = {".txt", ".csv", ".tsv"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 
@@ -72,6 +79,9 @@ class SECItem:
     trace: TraceData | None = None
     settings: PlotSettings | None = None
     svg: str = ""
+    overlay_label: str = ""
+    overlay_color: str = ""
+    included: bool = True
     plot_bottom_left: tuple[int, int] | None = None
     plot_top_right: tuple[int, int] | None = None
     sampled_trace_color: str = "#858585"
@@ -178,12 +188,14 @@ def _double_spin(minimum: float = -1_000_000, maximum: float = 1_000_000) -> QDo
 class BenchArcSECWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("BenchArc SEC 0.2.4")
+        self.setWindowTitle("BenchArc SEC 0.3.0")
         self.resize(1320, 820)
         self.setAcceptDrops(True)
 
         self.items: list[SECItem] = []
         self.current_item_index = -1
+        self.in_overlay = False
+        self.overlay_settings: PlotSettings | None = None
         self.trace: TraceData | None = None
         self.current_svg = ""
         self.source_path: Path | None = None
@@ -219,13 +231,13 @@ class BenchArcSECWindow(QMainWindow):
         toolbar.addAction(open_image)
         toolbar.addSeparator()
 
-        apply_all = QAction("Apply settings to all", self)
-        apply_all.triggered.connect(self.apply_current_settings_to_all)
-        toolbar.addAction(apply_all)
+        self.apply_all = QAction("Apply settings to all", self)
+        self.apply_all.triggered.connect(self.apply_current_settings_to_all)
+        toolbar.addAction(self.apply_all)
 
-        batch_export = QAction("Batch export", self)
-        batch_export.triggered.connect(self.batch_export_dialog)
-        toolbar.addAction(batch_export)
+        self.batch_action = QAction("Batch export", self)
+        self.batch_action.triggered.connect(self.batch_export_dialog)
+        toolbar.addAction(self.batch_action)
         toolbar.addSeparator()
 
         export_svg = QAction("Export SVG", self)
@@ -253,7 +265,8 @@ class BenchArcSECWindow(QMainWindow):
             self,
             "BenchArc SEC User Guide",
             "1. Add one or more UNICORN TXT, CSV, or TSV files.\n"
-            "2. Select a chromatogram in the Source list.\n"
+            "2. Select a chromatogram, or enable Overlay curves to compare files.\n"
+            "   Check the curves to include, double-click a name to edit it, or click its color.\n"
             "3. Adjust axis limits, tick spacing, labels, and publication style.\n"
             "4. Optionally normalize the Y axis or subtract the visible baseline.\n"
             "5. For peak area, enter the start/end volume and enable Calculate and shade.\n"
@@ -266,7 +279,7 @@ class BenchArcSECWindow(QMainWindow):
         QMessageBox.about(
             self,
             "About BenchArc SEC",
-            "BenchArc SEC 0.2.4\n\n"
+            "BenchArc SEC 0.3.0\n\n"
             "Publication-ready size-exclusion chromatography figures.\n\n"
             "Copyright © 2026 Yang Yu. All rights reserved.\n"
             "https://github.com/yny0420/BenchArc-SEC",
@@ -285,6 +298,10 @@ class BenchArcSECWindow(QMainWindow):
 
         source_group = QGroupBox("Source")
         source_layout = QVBoxLayout(source_group)
+        self.overlay = QCheckBox("Overlay curves")
+        self.overlay.setEnabled(False)
+        self.overlay.toggled.connect(self.toggle_overlay)
+        source_layout.addWidget(self.overlay)
         self.source_label = QLabel("No file loaded")
         self.source_label.setWordWrap(True)
         source_layout.addWidget(self.source_label)
@@ -292,9 +309,31 @@ class BenchArcSECWindow(QMainWindow):
         self.source_list.setMinimumHeight(100)
         self.source_list.currentRowChanged.connect(self.select_item)
         source_layout.addWidget(self.source_list)
-        remove_source = QPushButton("Remove selected from batch")
-        remove_source.clicked.connect(self.remove_selected_item)
-        source_layout.addWidget(remove_source)
+        self.remove_source = QPushButton("Remove selected from batch")
+        self.remove_source.clicked.connect(self.remove_selected_item)
+        source_layout.addWidget(self.remove_source)
+        self.overlay_panel = QWidget()
+        panel = QVBoxLayout(self.overlay_panel)
+        panel.setContentsMargins(0, 0, 0, 0)
+        self.curve_table = QTableWidget(0, 2)
+        self.curve_table.setHorizontalHeaderLabels(["Curve · double-click to rename", "Color"])
+        self.curve_table.verticalHeader().hide()
+        self.curve_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.curve_table.setColumnWidth(1, 62)
+        self.curve_table.setMinimumHeight(148)
+        self.curve_table.itemChanged.connect(self._curve_changed)
+        panel.addWidget(self.curve_table)
+        options = QHBoxLayout()
+        self.show_legend = QCheckBox("Show legend")
+        self.show_legend.setChecked(True)
+        self.show_legend.toggled.connect(self.schedule_preview)
+        options.addWidget(self.show_legend)
+        fit = QPushButton("Fit axes to curves")
+        fit.clicked.connect(lambda: self.fit_curves())
+        options.addWidget(fit)
+        panel.addLayout(options)
+        self.overlay_panel.hide()
+        source_layout.addWidget(self.overlay_panel)
         controls.addWidget(source_group)
 
         self.image_group = self._build_image_group()
@@ -330,6 +369,7 @@ class BenchArcSECWindow(QMainWindow):
 
         style_group = QGroupBox("Publication style")
         style_form = QFormLayout(style_group)
+        self.style_form = style_form
         self.reference_preset = QPushButton("Apply bold gray preset")
         self.reference_preset.clicked.connect(self.apply_reference_preset)
         style_form.addRow(self.reference_preset)
@@ -377,8 +417,8 @@ class BenchArcSECWindow(QMainWindow):
         transform_form.addRow(note)
         controls.addWidget(transform_group)
 
-        area_group = QGroupBox("Peak area")
-        area_form = QFormLayout(area_group)
+        self.area_group = QGroupBox("Peak area")
+        area_form = QFormLayout(self.area_group)
         self.show_area = QCheckBox()
         self.area_start = _double_spin()
         self.area_end = _double_spin()
@@ -392,7 +432,7 @@ class BenchArcSECWindow(QMainWindow):
         area_form.addRow("End (ml)", self.area_end)
         area_form.addRow(suggest_area)
         area_form.addRow(self.area_result_label)
-        controls.addWidget(area_group)
+        controls.addWidget(self.area_group)
         controls.addStretch(1)
 
         scroll = QScrollArea()
@@ -411,6 +451,11 @@ class BenchArcSECWindow(QMainWindow):
         self.preview_stack = QStackedWidget()
         self.preview_stack.addWidget(self.svg_preview)
         self.preview_stack.addWidget(self.image_canvas)
+        self.preview_error = QLabel()
+        self.preview_error.setWordWrap(True)
+        self.preview_error.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview_error.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_stack.addWidget(self.preview_error)
         layout.addWidget(self.preview_stack, 1)
 
         self._connect_render_controls()
@@ -474,8 +519,6 @@ class BenchArcSECWindow(QMainWindow):
             self.label_font,
             self.smooth_window,
             self.color_tolerance,
-            self.normalization_peak_x,
-            self.normalization_window,
             self.area_start,
             self.area_end,
         )
@@ -490,12 +533,22 @@ class BenchArcSECWindow(QMainWindow):
             self.show_area,
         ):
             widget.toggled.connect(self.schedule_preview)
+        for widget in (self.normalization_peak_x, self.normalization_window):
+            widget.valueChanged.connect(self._reference_changed)
         self.normalization_mode.currentIndexChanged.connect(self.normalization_changed)
         self.normalization_changed()
 
     def schedule_preview(self) -> None:
-        if not self._loading_controls and self.trace is not None:
+        if not self._loading_controls and (self.trace is not None or self.in_overlay):
             self.render_timer.start()
+
+    def _reference_changed(self) -> None:
+        if self._loading_controls:
+            return
+        if self.in_overlay and self.normalization_mode.currentData() == "peak":
+            self.fit_curves(fit_x=False)
+        else:
+            self.schedule_preview()
 
     def _update_normalization_controls(self) -> None:
         peak_mode = self.normalization_mode.currentData() == "peak"
@@ -526,7 +579,10 @@ class BenchArcSECWindow(QMainWindow):
                 self.y_label.setText(label)
         finally:
             self._loading_controls = False
-        self.schedule_preview()
+        if self.in_overlay:
+            self.fit_curves(fit_x=False)
+        else:
+            self.schedule_preview()
 
     def set_area_around_main_peak(self) -> None:
         if self.trace is None:
@@ -572,7 +628,7 @@ class BenchArcSECWindow(QMainWindow):
             area_start=self.area_start.value(),
             area_end=self.area_end.value(),
         )
-        return with_normalized_axis(settings)
+        return settings if self.in_overlay else with_normalized_axis(settings)
 
     def _apply_settings_to_controls(self, settings: PlotSettings) -> None:
         self._loading_controls = True
@@ -707,18 +763,113 @@ class BenchArcSECWindow(QMainWindow):
                 continue
             if first_new < 0:
                 first_new = len(self.items)
+            names = {other.overlay_label for other in self.items}
+            item.overlay_label = path.stem
+            suffix_number = 2
+            while item.overlay_label in names:
+                item.overlay_label = f"{path.stem} ({suffix_number})"
+                suffix_number += 1
+            used = {other.overlay_color for other in self.items}
+            item.overlay_color = next((c for c in OVERLAY_COLORS if c not in used),
+                                      QColor.fromHsv(len(self.items) * 137 % 360, 185, 185).name())
             self.items.append(item)
             existing.add(path.resolve())
             label = f"{path.name}  [{'data' if item.kind == 'data' else 'image'}]"
             self.source_list.addItem(label)
 
+        self.overlay.setEnabled(bool(self.items))
         if first_new >= 0:
-            self.source_list.setCurrentRow(first_new)
+            if self.in_overlay:
+                self._populate_curves()
+                self.fit_curves()
+            else:
+                self.source_list.setCurrentRow(first_new)
+                self.overlay_settings = None
         if errors:
             QMessageBox.warning(self, "Some files were not added", "\n".join(errors))
+        if self.in_overlay:
+            return
         self.statusBar().showMessage(
             f"Batch contains {len(self.items)} file(s). Select an item to edit it."
         )
+
+    def toggle_overlay(self, enabled: bool) -> None:
+        self.render_timer.stop()
+        if enabled:
+            self._store_current_item()
+            self.current_item_index = -1
+        else:
+            self.overlay_settings = self._settings_from_controls()
+        self.in_overlay = enabled
+        self.overlay_panel.setVisible(enabled)
+        for widget in (self.source_list, self.remove_source, self.area_group, self.reference_preset):
+            widget.setVisible(not enabled)
+        self.style_form.setRowVisible(self.color_button, not enabled)
+        self.apply_all.setEnabled(not enabled)
+        self.batch_action.setEnabled(not enabled)
+        if not enabled:
+            self.select_item(self.source_list.currentRow())
+            self.statusBar().showMessage("Single chromatogram")
+            return
+        self.image_group.hide()
+        self._populate_curves()
+        if self.overlay_settings is None:
+            first = next((item.trace for item in self.items if item.trace is not None), None)
+            if first is not None:
+                self._apply_settings_to_controls(replace(self._suggest_item_settings(first), trace_width=4.5))
+            self.fit_curves()
+        else:
+            self._apply_settings_to_controls(self.overlay_settings)
+            self.update_preview()
+
+    def _populate_curves(self) -> None:
+        table = self.curve_table
+        table.blockSignals(True)
+        table.setRowCount(0)
+        for index, item in enumerate(self.items):
+            if item.trace is None:
+                continue
+            row = table.rowCount()
+            table.insertRow(row)
+            name = QTableWidgetItem(item.overlay_label)
+            name.setData(Qt.ItemDataRole.UserRole, index)
+            name.setToolTip(f"{item.path}\n{item.trace.x_name} / {item.trace.y_name}")
+            name.setCheckState(Qt.CheckState.Checked if item.included else Qt.CheckState.Unchecked)
+            table.setItem(row, 0, name)
+            button = QPushButton()
+            button.setToolTip(f"Change color · {item.path.name}")
+            button.setStyleSheet(f"background: {item.overlay_color}; border-radius: 5px; margin: 4px;")
+            button.clicked.connect(lambda checked=False, i=item, b=button: self._choose_curve_color(i, b))
+            table.setCellWidget(row, 1, button)
+        table.blockSignals(False)
+
+    def _choose_curve_color(self, item: SECItem, button: QPushButton) -> None:
+        color = QColorDialog.getColor(QColor(item.overlay_color), self, item.overlay_label)
+        if color.isValid():
+            item.overlay_color = color.name()
+            button.setStyleSheet(f"background: {item.overlay_color}; border-radius: 5px; margin: 4px;")
+            self.schedule_preview()
+
+    def _curve_changed(self, cell: QTableWidgetItem) -> None:
+        item = self.items[cell.data(Qt.ItemDataRole.UserRole)]
+        item.included = cell.checkState() == Qt.CheckState.Checked
+        item.overlay_label = cell.text().strip() or item.path.stem
+        if cell.text() != item.overlay_label:
+            cell.setText(item.overlay_label)
+        self.schedule_preview()
+
+    def _curves(self) -> list[OverlayCurve]:
+        return [OverlayCurve(item.trace, item.overlay_label, item.overlay_color)
+                for item in self.items if item.trace is not None and item.included]
+
+    def fit_curves(self, *, fit_x: bool = True) -> None:
+        try:
+            settings = fit_overlay(self._curves(), self._settings_from_controls(), fit_x=fit_x)
+        except ValueError:
+            self.update_preview()
+            return
+        self._apply_settings_to_controls(settings)
+        self.update_preview()
 
     def _store_current_item(self) -> None:
         if not (0 <= self.current_item_index < len(self.items)):
@@ -733,13 +884,15 @@ class BenchArcSECWindow(QMainWindow):
         item.color_tolerance = self.color_tolerance.value()
 
     def select_item(self, row: int) -> None:
-        if self._switching_item or (row >= 0 and row == self.current_item_index):
+        if self.in_overlay or self._switching_item or (row >= 0 and row == self.current_item_index):
             return
         self._store_current_item()
         if not (0 <= row < len(self.items)):
             self.current_item_index = -1
             self.trace = None
             self.current_svg = ""
+            self.preview_error.setText("Add data files to begin.")
+            self.preview_stack.setCurrentWidget(self.preview_error)
             self.source_label.setText("No file loaded")
             return
 
@@ -796,6 +949,8 @@ class BenchArcSECWindow(QMainWindow):
         self._switching_item = True
         self.source_list.takeItem(row)
         self.items.pop(row)
+        self.overlay_settings = None
+        self.overlay.setEnabled(bool(self.items))
         self.current_item_index = -1
         self._switching_item = False
         if self.items:
@@ -892,17 +1047,45 @@ class BenchArcSECWindow(QMainWindow):
             self._show_error("Could not extract curve", exc)
             return
         self.preview_stack.setCurrentWidget(self.svg_preview)
+        self.overlay_settings = None
         self.update_preview()
         self.statusBar().showMessage(
             "Approximate curve extracted from image. Verify it against the source image before export."
         )
 
+    def _preview_failed(self, message: str) -> None:
+        self.current_svg = ""
+        self.preview_error.setText(message)
+        self.preview_stack.setCurrentWidget(self.preview_error)
+        self.statusBar().showMessage(f"Preview error: {message}")
+
     def update_preview(self) -> None:
+        self.render_timer.stop()
+        if self.in_overlay:
+            curves = self._curves()
+            skipped = len(self.items) - self.curve_table.rowCount()
+            self.source_label.setText(
+                f"{len(curves)} selected · Check that axis units match."
+                + (f" {skipped} image(s) need extraction." if skipped else "")
+            )
+            try:
+                self.current_svg = render_overlay_svg(
+                    curves, self._settings_from_controls(), legend=self.show_legend.isChecked()
+                )
+            except ValueError as exc:
+                self._preview_failed(str(exc))
+                return
+            self.preview_stack.setCurrentWidget(self.svg_preview)
+            self.svg_preview.load(QByteArray(self.current_svg.encode("utf-8")))
+            mode = self.normalization_mode.currentText()
+            self.statusBar().showMessage(f"Overlay · {len(curves)} curve(s) · Y-axis scaling: {mode}")
+            return
         if self.trace is None:
             return
         try:
             settings = self._settings_from_controls()
             self.current_svg = render_svg(self.trace, settings)
+            self.preview_stack.setCurrentWidget(self.svg_preview)
             self.svg_preview.load(QByteArray(self.current_svg.encode("utf-8")))
             if settings.show_area:
                 result = integrate_peak(self.trace, settings)
@@ -916,7 +1099,7 @@ class BenchArcSECWindow(QMainWindow):
                 item.svg = self.current_svg
         except Exception as exc:
             self.area_result_label.setText(f"Calculation unavailable: {exc}")
-            self.statusBar().showMessage(f"Preview error: {exc}")
+            self._preview_failed(str(exc))
 
     def _format_area_result(self, result: PeakAreaResult) -> str:
         displayed_unit = "relative·ml" if result.normalization_x is not None else "mAU·ml"
@@ -934,6 +1117,8 @@ class BenchArcSECWindow(QMainWindow):
         return text
 
     def _default_export_name(self, suffix: str) -> str:
+        if self.in_overlay:
+            return f"SEC_overlay{suffix}"
         stem = self.source_path.stem if self.source_path else "bencharc_sec"
         return f"{stem}_publication{suffix}"
 
@@ -1024,9 +1209,14 @@ class BenchArcSECWindow(QMainWindow):
                 writer.writerows(area_rows)
         return exported, skipped, report_path
 
+    def _export_ready(self) -> bool:
+        if self.render_timer.isActive():
+            self.update_preview()
+        return bool(self.current_svg)
+
     def export_svg(self) -> None:
-        if not self.current_svg:
-            QMessageBox.information(self, "Nothing to export", "Load or extract a chromatogram first.")
+        if not self._export_ready():
+            QMessageBox.information(self, "Nothing to export", "Check the preview and selected curves first.")
             return
         filename, _ = QFileDialog.getSaveFileName(
             self,
@@ -1040,13 +1230,13 @@ class BenchArcSECWindow(QMainWindow):
         self.statusBar().showMessage(f"Exported editable SVG: {filename}")
 
     def save_svg(self, filename: str | Path) -> None:
-        if not self.current_svg:
+        if not self._export_ready():
             raise ValueError("No chromatogram is available to export.")
         Path(filename).write_text(self.current_svg, encoding="utf-8")
 
     def export_png(self) -> None:
-        if not self.current_svg:
-            QMessageBox.information(self, "Nothing to export", "Load or extract a chromatogram first.")
+        if not self._export_ready():
+            QMessageBox.information(self, "Nothing to export", "Check the preview and selected curves first.")
             return
         filename, _ = QFileDialog.getSaveFileName(
             self,
@@ -1062,7 +1252,7 @@ class BenchArcSECWindow(QMainWindow):
         self.statusBar().showMessage(f"Exported 600 dpi PNG: {filename}")
 
     def save_png(self, filename: str | Path) -> bool:
-        if not self.current_svg:
+        if not self._export_ready():
             raise ValueError("No chromatogram is available to export.")
         return self._save_png_from_svg(self.current_svg, filename)
 
