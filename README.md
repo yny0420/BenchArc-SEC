@@ -7,6 +7,26 @@ exports or calibrated chromatogram images into publication-ready figures.
 - [Copyright information](COPYRIGHT.md)
 - [Download the latest macOS DMG](https://github.com/yny0420/BenchArc-SEC/releases/latest)
 
+## Compare SEC runs
+
+Select multiple files with **Add data files**, then turn on **Overlay curves**.
+Click a color swatch to change the trace color or double-click a name to edit the legend.
+
+![BenchArc SEC with three selected traces and editable colors](docs/gallery/overlay-window.png)
+
+### Example exports
+
+These plots were exported from BenchArc SEC 0.3.0 using synthetic data.
+Click a plot for a larger view.
+
+| Peak position | Peak height |
+| --- | --- |
+| [![Three peaks at 12, 13 and 14 mL](docs/gallery/peak-shift.png)](docs/gallery/peak-shift.png) | [![Three traces with peak heights of 40, 80 and 160 mAU](docs/gallery/peak-height.png)](docs/gallery/peak-height.png) |
+| The main peak shifts by 1 mL between runs. | The three peaks share the same shape and position. Scaling each to its visible maximum makes the traces overlap. |
+| **Peak separation** | **Mixed file formats** |
+| [![Shoulder, partially separated peaks and resolved peaks](docs/gallery/resolution.png)](docs/gallery/resolution.png) | [![CSV, TSV and UNICORN traces on a common volume axis](docs/gallery/mixed-formats.png)](docs/gallery/mixed-formats.png) |
+| Each run is normalized to its reference peak at 17 mL. | CSV, TSV and UNICORN TXT traces retain their original sampling intervals. |
+
 ## Installation
 
 Download the latest DMG, open it, and drag **BenchArc SEC** to Applications.
